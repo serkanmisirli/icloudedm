@@ -216,6 +216,8 @@ textarea{width:100%;height:220px;background:#06080b;color:var(--ink);border:1px 
 <p class="mut" style="margin:0">ELM327 uyumlu bir OBD-II adaptörü aracın direksiyon altındaki 16 pinli sokete tak ve kontağı aç.</p>
 <div id="envNote"></div>
 <button class="opt" data-k="abt" id="oAbt" hidden><b>Bluetooth</b><span>Telefonla eşleştirilmiş ELM327 adaptör (klasik veya çift modlu). İlk kez kullanıyorsan önce telefonun Bluetooth ayarlarından adaptörle eşleş; PIN genelde 1234 veya 0000.</span></button>
+<button class="opt" data-k="wifi" id="oWifi" hidden><b>Wi-Fi adaptör</b><span>Önce telefonu adaptörün Wi-Fi ağına bağla (genelde “WiFi_OBDII” veya “V-LINK”). Adres çoğunlukla 192.168.0.10, port 35000.</span></button>
+<div id="wifiF" style="display:none;gap:8px;margin-top:8px"><input id="wHost" value="192.168.0.10" aria-label="Adaptör IP adresi" inputmode="decimal" style="flex:1;min-height:44px;font:16px Barlow,sans-serif;background:var(--p2);color:var(--ink);border:1px solid var(--ln);border-radius:8px;padding:0 10px"><input id="wPort" value="35000" aria-label="Port" inputmode="numeric" style="width:6.5em;min-height:44px;font:16px Barlow,sans-serif;background:var(--p2);color:var(--ink);border:1px solid var(--ln);border-radius:8px;padding:0 10px"></div>
 <button class="opt" data-k="ble" id="oBle"><b>Bluetooth (BLE)</b><span>Android telefonda Chrome. Adaptör “BLE” veya “Bluetooth 4.0” destekli olmalı; eski klasik Bluetooth modeller tarayıcıda görünmez.</span></button>
 <button class="opt" data-k="ser" id="oSer"><b>USB / seri port</b><span>Bilgisayarda Chrome veya Edge. USB kablolu adaptörler ve bilgisayarla eşleştirilmiş klasik Bluetooth adaptörler.</span></button>
 <label id="baudL" class="mut" style="display:flex;gap:8px;align-items:center;margin-top:8px;font-size:14px">Seri hız <select id="baud"><option>38400</option><option>115200</option><option>9600</option><option>500000</option></select></label>
@@ -490,15 +492,21 @@ function pickDevice(list){return new Promise((res,rej)=>{
  m.onclick=e=>{const b=e.target.closest('[data-i]');if(b){done();res(list[+b.dataset.i])}else if(e.target===m||e.target.id==='devCancel'){done();rej(new Error('Cihaz seçilmedi'))}};
 })}
 class ABT{
+ constructor(m){this.mode=m}
  async open(){
+  if(this.mode==='wifi')return this.link(()=>AndroidBT.connectTcp($('#wHost').value.trim()||'192.168.0.10',parseInt($('#wPort').value,10)||35000),'Wi-Fi adaptör');
   let r=JSON.parse(AndroidBT.devices());
   if(r&&r.error==='PERM'){const ok=await new Promise(res=>{window.__btEvt=(e,v)=>{if(e==='perm')res(v)}});if(!ok)throw new Error('Bluetooth izni verilmedi');r=JSON.parse(AndroidBT.devices())}
   if(r&&r.error)throw new Error(r.error);
   if(!r.length)throw new Error('Eşleştirilmiş Bluetooth cihazı yok. Önce telefonun Bluetooth ayarlarından adaptörle eşleş (PIN genelde 1234 veya 0000).');
-  const d=await pickDevice(r);this.name=d.name||'Bluetooth adaptör';
+  const d=await pickDevice(r);
+  return this.link(()=>AndroidBT.connect(d.address),d.name||'Bluetooth adaptör');
+ }
+ async link(go,name){
+  this.name=name;
   window.__btData=x=>this.ondata&&this.ondata(x);
   setSt('busy','Adaptöre bağlanıyor…');
-  await new Promise((res,rej)=>{let op=false;window.__btEvt=(e,m)=>{if(e==='open'){op=true;res()}else if(!op&&e==='error')rej(new Error(m||'Bağlanamadı'));else if(e==='close'||e==='error'){this.onclose&&this.onclose()}};AndroidBT.connect(d.address)});
+  await new Promise((res,rej)=>{let op=false;window.__btEvt=(e,m)=>{if(e==='open'){op=true;res()}else if(!op&&e==='error')rej(new Error(m||'Bağlanamadı'));else if(e==='close'||e==='error'){this.onclose&&this.onclose()}};go()});
  }
  async send(s){AndroidBT.write(s)}
  close(){this.onclose=null;try{AndroidBT.close()}catch(e){}}
@@ -609,7 +617,7 @@ function setSt(k,t){$('#dot').className='dot '+k;$('#stx').textContent=t;$('#con
 async function disconnect(){S.polling=false;const e=elm;elm=null;S.kind=null;if(e)try{await e.tr.close()}catch(x){}setSt('','Bağlı değil')}
 async function connect(kind){
  closeM();await disconnect();
- const tr=kind==='abt'?new ABT():kind==='ble'?new BLE():kind==='ser'?new Ser(+$('#baud').value):new Sim();
+ const tr=kind==='abt'||kind==='wifi'?new ABT(kind):kind==='ble'?new BLE():kind==='ser'?new Ser(+$('#baud').value):new Sim();
  setSt('busy','Bağlanıyor…');
  try{
   await tr.open();elm=new ELM(tr);
@@ -627,7 +635,7 @@ async function connect(kind){
  }
 }
 function envNote(){
- if(window.AndroidBT){$('#oAbt').hidden=false;$('#oBle').hidden=true;$('#oSer').hidden=true;$('#baudL').hidden=true;$('#envNote').innerHTML='';return}
+ if(window.AndroidBT){$('#oAbt').hidden=false;$('#oWifi').hidden=false;$('#wifiF').style.display='flex';$('#oBle').hidden=true;$('#oSer').hidden=true;$('#baudL').hidden=true;$('#envNote').innerHTML='';return}
  let inFrame=false;try{inFrame=window.self!==window.top}catch(e){inFrame=true}
  const n=[];
  if(!navigator.bluetooth)$('#oBle').disabled=true;
@@ -819,7 +827,7 @@ $('#qc').onclick=e=>{const b=e.target.closest('button');if(b)term(b.dataset.c)};
 
 /* ---------- Genel arayüz ---------- */
 function need(){if(elm)return true;toast('Önce adaptöre bağlan');openCon();return false}
-function toast(t){const e=$('#toast');e.textContent=t;e.hidden=false;clearTimeout(toast.t);toast.t=setTimeout(()=>e.hidden=true,3600)}
+function toast(t){const e=$('#toast');e.textContent=t;e.hidden=false;clearTimeout(toast.t);toast.t=setTimeout(()=>e.hidden=true,t.length>60?9000:3600)}
 function copy(t){navigator.clipboard.writeText(t).then(()=>toast('Panoya kopyalandı')).catch(()=>{$('#txt').value=t;openM('#mTxt');$('#txt').select()})}
 function openM(s){$(s).hidden=false}
 function closeM(){$$('.modal').forEach(m=>m.hidden=true)}

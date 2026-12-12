@@ -18,7 +18,14 @@ import android.webkit.WebViewClient;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+
+import java.io.Closeable;
 import java.io.InputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
@@ -32,7 +39,7 @@ public class MainActivity extends Activity {
     private static final int REQ_BT = 7;
 
     private WebView web;
-    private volatile BluetoothSocket socket;
+    private volatile Closeable socket;
     private volatile OutputStream out;
     private final ExecutorService writer = Executors.newSingleThreadExecutor();
 
@@ -75,7 +82,7 @@ public class MainActivity extends Activity {
     }
 
     private void closeSocket() {
-        BluetoothSocket s = socket;
+        Closeable s = socket;
         socket = null;
         out = null;
         if (s != null) try { s.close(); } catch (Exception ignored) {}
@@ -122,37 +129,87 @@ public class MainActivity extends Activity {
                 closeSocket();
                 BluetoothAdapter a = BluetoothAdapter.getDefaultAdapter();
                 BluetoothSocket s = null;
+                BluetoothDevice d;
                 try {
-                    BluetoothDevice d = a.getRemoteDevice(address);
-                    a.cancelDiscovery();
-                    try {
-                        s = d.createRfcommSocketToServiceRecord(SPP);
-                        s.connect();
-                    } catch (Exception first) {
-                        try { if (s != null) s.close(); } catch (Exception ignored) {}
-                        // Ucuz ELM327 klonları için yedek yöntem (kanal 1)
-                        Method m = d.getClass().getMethod("createRfcommSocket", int.class);
-                        s = (BluetoothSocket) m.invoke(d, 1);
-                        s.connect();
-                    }
-                    socket = s;
-                    out = s.getOutputStream();
-                    InputStream in = s.getInputStream();
-                    evt("open", null);
-                    byte[] buf = new byte[1024];
-                    int n;
-                    while ((n = in.read(buf)) > 0) {
-                        String chunk = new String(buf, 0, n, StandardCharsets.ISO_8859_1);
-                        js("window.__btData&&window.__btData(" + JSONObject.quote(chunk) + ")");
-                    }
-                    if (socket == s) { closeSocket(); evt("close", null); }
+                    d = a.getRemoteDevice(address);
                 } catch (Exception e) {
-                    boolean wasOpen = socket == s && s != null;
-                    try { if (s != null) s.close(); } catch (Exception ignored) {}
-                    if (wasOpen) { socket = null; out = null; evt("close", null); }
-                    else evt("error", "Adaptöre bağlanılamadı. Adaptör takılı ve kontak açık mı? (" + e.getMessage() + ")");
+                    evt("error", "Geçersiz cihaz: " + e.getMessage());
+                    return;
+                }
+                // Android 12+ bu çağrı için ayrı izin istiyor; yetki yoksa atla
+                try { a.cancelDiscovery(); } catch (Throwable ignored) {}
+                String last = "";
+                for (int attempt = 0; attempt < 3 && s == null; attempt++) {
+                    BluetoothSocket t = null;
+                    try {
+                        if (attempt == 0) t = d.createRfcommSocketToServiceRecord(SPP);
+                        else if (attempt == 1) t = d.createInsecureRfcommSocketToServiceRecord(SPP);
+                        else {
+                            // Ucuz ELM327 klonları için yedek yöntem (kanal 1)
+                            Method m = d.getClass().getMethod("createRfcommSocket", int.class);
+                            t = (BluetoothSocket) m.invoke(d, 1);
+                        }
+                        t.connect();
+                        s = t;
+                    } catch (Throwable e) {
+                        last = String.valueOf(e.getMessage());
+                        try { if (t != null) t.close(); } catch (Exception ignored) {}
+                    }
+                }
+                if (s == null) {
+                    evt("error", "Adaptöre Bluetooth ile bağlanılamadı. Adaptör takılı, kontak açık mı? Başka bir uygulama adaptöre bağlı olmasın. (" + last + ")");
+                    return;
+                }
+                try {
+                    run(s, s.getInputStream(), s.getOutputStream());
+                } catch (Exception e) {
+                    evt("error", "Bağlantı hatası: " + e.getMessage());
                 }
             }).start();
+        }
+
+        @JavascriptInterface
+        public void connectTcp(final String host, final int port) {
+            new Thread(() -> {
+                closeSocket();
+                Socket sock = new Socket();
+                try {
+                    // Adaptörün Wi-Fi ağı internetsiz olduğu için soketi Wi-Fi'ye bağla
+                    try {
+                        ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+                        for (Network n : cm.getAllNetworks()) {
+                            NetworkCapabilities c = cm.getNetworkCapabilities(n);
+                            if (c != null && c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) { n.bindSocket(sock); break; }
+                        }
+                    } catch (Throwable ignored) {}
+                    sock.connect(new InetSocketAddress(host, port), 6000);
+                    sock.setTcpNoDelay(true);
+                } catch (Exception e) {
+                    try { sock.close(); } catch (Exception ignored) {}
+                    evt("error", "Wi-Fi adaptöre bağlanılamadı (" + host + ":" + port + "). Telefon adaptörün Wi-Fi ağına bağlı mı? (" + e.getMessage() + ")");
+                    return;
+                }
+                try {
+                    run(sock, sock.getInputStream(), sock.getOutputStream());
+                } catch (Exception e) {
+                    evt("error", "Bağlantı hatası: " + e.getMessage());
+                }
+            }).start();
+        }
+
+        private void run(Closeable s, InputStream in, OutputStream o) {
+            socket = s;
+            out = o;
+            evt("open", null);
+            byte[] buf = new byte[1024];
+            try {
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    String chunk = new String(buf, 0, n, StandardCharsets.ISO_8859_1);
+                    js("window.__btData&&window.__btData(" + JSONObject.quote(chunk) + ")");
+                }
+            } catch (Exception ignored) {}
+            if (socket == s) { closeSocket(); evt("close", null); }
         }
 
         @JavascriptInterface
